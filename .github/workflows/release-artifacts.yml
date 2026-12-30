@@ -1,0 +1,181 @@
+name: Tasks CLI Release Artifacts
+
+on:
+  push:
+    tags:
+      - 'v*'
+  workflow_dispatch:
+    inputs:
+      release_tag:
+        description: Optional release tag to build and publish (defaults to ref)
+        required: false
+        type: string
+
+permissions:
+  contents: write
+
+env:
+  CARGO_BUILD_JOBS: '4'
+  CARGO_INCREMENTAL: '0'
+
+jobs:
+  resolve-version:
+    runs-on: ubuntu-24.04
+    outputs:
+      version: ${{ steps.version.outputs.version }}
+      tag: ${{ steps.version.outputs.tag }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ github.event.inputs.release_tag || github.ref }}
+
+      - name: Resolve release version
+        id: version
+        shell: bash
+        run: |
+          set -euo pipefail
+          VERSION="$(sed -n 's/^version = "\([^"]*\)"$/\1/p' Cargo.toml | head -n 1)"
+          if [[ ! "$VERSION" =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]]; then
+            echo "Cargo.toml must declare a stable X.Y.Z version." >&2
+            exit 1
+          fi
+          TAG="v${VERSION}"
+          if [[ "${GITHUB_REF}" == refs/tags/* ]]; then
+            if [[ "${GITHUB_REF_NAME}" != "$TAG" ]]; then
+              echo "Tag ${GITHUB_REF_NAME} does not match Cargo.toml ${VERSION}." >&2
+              exit 1
+            fi
+          fi
+          echo "version=${VERSION}" >> "$GITHUB_OUTPUT"
+          echo "tag=${TAG}" >> "$GITHUB_OUTPUT"
+
+  build:
+    name: ${{ matrix.target }}
+    needs: resolve-version
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - runner: ubuntu-24.04
+            target: x86_64-unknown-linux-gnu
+          - runner: ubuntu-24.04-arm
+            target: aarch64-unknown-linux-gnu
+          - runner: macos-15-intel
+            target: x86_64-apple-darwin
+          - runner: macos-15
+            target: aarch64-apple-darwin
+    runs-on: ${{ matrix.runner }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ github.event.inputs.release_tag || github.ref }}
+
+      - name: Install Rust toolchain
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: ${{ matrix.target }}
+          components: clippy
+
+      - name: Install Linux build headers
+        if: runner.os == 'Linux'
+        run: |
+          sudo apt-get update
+          sudo apt-get install --yes --no-install-recommends pkg-config libdbus-1-dev
+
+      - name: Build, test, and package tks
+        shell: bash
+        env:
+          MACOSX_DEPLOYMENT_TARGET: '12.0'
+          VERSION: ${{ needs.resolve-version.outputs.version }}
+          RELEASE_TARGET: ${{ matrix.target }}
+        run: |
+          set -euo pipefail
+          cargo test --locked
+          cargo clippy --locked --all-targets -- -D warnings
+          cargo build --locked --release --target "$RELEASE_TARGET"
+          BIN="target/$RELEASE_TARGET/release/tks"
+          "$BIN" --version
+          mkdir -p "$PWD/dist"
+          bash scripts/package-release.sh \
+            --version "$VERSION" \
+            --target "$RELEASE_TARGET" \
+            --binary "$BIN" \
+            --output-dir "$PWD/dist"
+
+      - name: Upload target artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: tks-${{ matrix.target }}
+          path: |
+            dist/tks-v*-${{ matrix.target }}.tar.gz
+            dist/SHA256SUMS
+          if-no-files-found: error
+          retention-days: 14
+
+  assemble-and-publish:
+    name: Assemble and publish release
+    needs: [resolve-version, build]
+    runs-on: ubuntu-24.04
+    steps:
+      - name: Download all target artifacts
+        uses: actions/download-artifact@v4
+        with:
+          pattern: tks-*
+          path: ${{ runner.temp }}/tks-release-input
+          merge-multiple: false
+
+      - name: Assemble complete release bundle
+        env:
+          VERSION: ${{ needs.resolve-version.outputs.version }}
+        run: |
+          set -euo pipefail
+          input="$RUNNER_TEMP/tks-release-input"
+          output="$RUNNER_TEMP/tks-release"
+          mkdir -p "$output"
+          : > "$output/SHA256SUMS"
+          for target in \
+            x86_64-unknown-linux-gnu \
+            aarch64-unknown-linux-gnu \
+            x86_64-apple-darwin \
+            aarch64-apple-darwin; do
+            artifact="$input/tks-$target"
+            archive="tks-v${VERSION}-${target}.tar.gz"
+            checksums="$artifact/SHA256SUMS"
+            [[ -f "$artifact/$archive" && -f "$checksums" ]]
+            mapfile -t entries < "$checksums"
+            [[ "${#entries[@]}" -eq 1 ]]
+            read -r digest name extra <<< "${entries[0]}"
+            [[ "$digest" =~ ^[[:xdigit:]]{64}$ ]]
+            [[ "$name" == "$archive" && -z "${extra:-}" ]]
+            cp "$artifact/$archive" "$output/$archive"
+            printf '%s  %s\n' "$digest" "$name" >> "$output/SHA256SUMS"
+          done
+          [[ "$(wc -l < "$output/SHA256SUMS")" -eq 4 ]]
+          (cd "$output" && sha256sum --check SHA256SUMS)
+
+      - name: Upload assembled release bundle
+        uses: actions/upload-artifact@v4
+        with:
+          name: tks-release-v${{ needs.resolve-version.outputs.version }}
+          path: ${{ runner.temp }}/tks-release/*
+          if-no-files-found: error
+          retention-days: 14
+
+      - name: Create or update GitHub Release
+        if: startsWith(github.ref, 'refs/tags/v') || github.event.inputs.release_tag != ''
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TAG: ${{ needs.resolve-version.outputs.tag }}
+          VERSION: ${{ needs.resolve-version.outputs.version }}
+        run: |
+          set -euo pipefail
+          cd "${{ runner.temp }}/tks-release"
+          sha256sum --check SHA256SUMS
+          NOTES="Tasks CLI (tks) v${VERSION} for Linux (x86_64, arm64) and macOS 12.0+ (x86_64, arm64). Install with: curl -fsSL https://tasks.asodya.com/cli.sh | bash"
+          if gh release view "$TAG" --repo "${{ github.repository }}" >/dev/null 2>&1; then
+            gh release upload "$TAG" --repo "${{ github.repository }}" --clobber *
+          else
+            gh release create "$TAG" --repo "${{ github.repository }}" --latest --title "Tasks CLI v${VERSION}" --notes "$NOTES" *
+          fi
+          gh release edit "$TAG" --repo "${{ github.repository }}" --draft=false --latest --title "Tasks CLI v${VERSION}" --notes "$NOTES"
+          test "$(gh release view "$TAG" --repo "${{ github.repository }}" --json isDraft --jq '.isDraft')" = false
